@@ -488,6 +488,39 @@ export default class DuplicateReviewerPlugin extends Plugin {
         }
     }
 
+    // ── merge duplicates ───────────────────────────────────────────────────
+
+    /**
+     * Merge all files in a group into the first file.
+     * Appends the content of each subsequent file (after a separator) into the
+     * first file, then moves the others to the trash.
+     */
+    async mergeGroup(files: TFile[]): Promise<void> {
+        if (files.length < 2) return;
+
+        const [primary, ...rest] = files;
+
+        try {
+            let merged = await this.app.vault.read(primary);
+
+            for (const file of rest) {
+                const content = await this.app.vault.read(file);
+                merged += `\n\n---\n\n${content}`;
+            }
+
+            await this.app.vault.modify(primary, merged);
+
+            for (const file of rest) {
+                await this.app.vault.trash(file, true);
+            }
+
+            new Notice(`Merged ${files.length} files into "${primary.basename}". ${rest.length} file(s) moved to trash.`);
+        } catch (error) {
+            new Notice(`Merge failed: ${error.message}`);
+            console.error("Merge error:", error);
+        }
+    }
+
     // ── multi-pane comparison ──────────────────────────────────────────────
 
     async openMultiPaneComparison(files: TFile[]): Promise<void> {

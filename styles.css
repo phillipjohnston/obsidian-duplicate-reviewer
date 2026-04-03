@@ -79,6 +79,23 @@
     background-color: var(--interactive-accent-hover);
 }
 
+/* Merge button in group header */
+.duplicate-review-merge-btn {
+    display: inline-block;
+    padding: 2px 8px;
+    margin-left: 8px;
+    font-size: 11px;
+    color: var(--text-on-accent);
+    background-color: var(--color-orange);
+    border-radius: 4px;
+    cursor: pointer;
+    transition: opacity 0.1s ease;
+}
+
+.duplicate-review-merge-btn:hover {
+    opacity: 0.85;
+}
+
 /* Dismiss button in group header */
 .duplicate-review-dismiss-btn {
     display: inline-block;

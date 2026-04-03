@@ -254,6 +254,16 @@ export class DuplicateReviewView extends ItemView {
             });
         }
 
+        // Merge button
+        const mergeBtn = folderTitleEl.createDiv("duplicate-review-merge-btn");
+        mergeBtn.setText("Merge");
+        mergeBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            await this.plugin.mergeGroup(group.files);
+            this.groups = this.groups.filter((g) => g !== group);
+            this.redraw();
+        });
+
         // Dismiss button (persists to ignore list)
         const dismissBtn = folderTitleEl.createDiv("duplicate-review-dismiss-btn");
         dismissBtn.setText("Dismiss");
