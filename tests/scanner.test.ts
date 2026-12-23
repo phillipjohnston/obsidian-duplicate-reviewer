@@ -82,6 +82,7 @@ describe("frontmatter exclusions", () => {
         assert.deepEqual(parseExclusionTargets("[[Foo|alias]]"), ["Foo"]);
         assert.deepEqual(parseExclusionTargets(["[[Foo]]", "Bar"]), ["Foo", "Bar"]);
         assert.deepEqual(parseExclusionTargets([["Foo"]]), ["Foo"]);
+        assert.deepEqual(parseExclusionTargets("[[Foo#Heading|alias]]"), ["Foo"]);
         assert.deepEqual(parseExclusionTargets(null), []);
     });
 
@@ -93,6 +94,23 @@ describe("frontmatter exclusions", () => {
         const pairs = await findTitleDuplicates(files, 0.8);
         assert.equal(pairs.length, 1);
         assert.deepEqual(filterExcludedCandidates(pairs, buildExclusionMap(app, files)), []);
+    });
+});
+
+describe("exclusions between notes of the same name", () => {
+    const files = [makeFile("a/Foo.md"), makeFile("b/Foo.md"), makeFile("c/Foo.md")];
+    const pairsLeft = async (path: string, link: string) => {
+        const { app } = makeScanApp(files, { frontmatter: { [path]: { "duplicate-exclusion": link } } });
+        const left = filterExcludedCandidates(await findTitleDuplicates(files, 0.8), buildExclusionMap(app, files));
+        return left.map((c) => `${c.file1.path} ${c.file2.path}`);
+    };
+
+    it("does not resolve a bare name to the declaring note itself", async () => {
+        assert.deepEqual(await pairsLeft("a/Foo.md", "[[Foo]]"), ["b/Foo.md c/Foo.md"]);
+    });
+
+    it("excludes only the linked note when given a path", async () => {
+        assert.deepEqual(await pairsLeft("a/Foo.md", "[[b/Foo]]"), ["a/Foo.md c/Foo.md", "b/Foo.md c/Foo.md"]);
     });
 });
 

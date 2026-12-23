@@ -222,78 +222,60 @@ export function findByPattern(
 
 /**
  * Recursively extract every string leaf from an arbitrary parsed-YAML value.
- * Strips `[[` / `]]` wrappers and any `|alias` suffix so that both
+ * Strips `[[` / `]]` wrappers, any `|alias` and any `#heading`, so that both
  * `[[Foo]]` and plain `Foo` resolve to `"Foo"`.
  */
 export function parseExclusionTargets(raw: unknown): string[] {
-    const results: string[] = [];
-
-    function walk(value: unknown): void {
-        if (typeof value === "string") {
-            let s = value.trim();
-            // Strip [[ ]] wrappers (may be nested from YAML flow-sequence parsing)
-            s = s.replace(/^\[\[/, "").replace(/\]\]$/, "");
-            // Strip |alias suffix
-            const pipeIdx = s.indexOf("|");
-            if (pipeIdx !== -1) s = s.substring(0, pipeIdx);
-            s = s.trim();
-            if (s) results.push(s);
-        } else if (Array.isArray(value)) {
-            for (const item of value) walk(item);
-        }
-    }
-
-    walk(raw);
-    return results;
-}
-
-/**
- * Resolve a link target name to a vault file path.
- * Tries exact path match first, then case-insensitive basename match.
- * Returns the file's path, or null if not found.
- */
-export function resolveLink(app: App, target: string): string | null {
-    // 1. Exact path (with and without .md extension)
-    const exact = app.vault.getFileByPath(target);
-    if (exact) return exact.path;
-    const exactMd = app.vault.getFileByPath(target + ".md");
-    if (exactMd) return exactMd.path;
-
-    // 2. Case-insensitive basename match (common [[Just a Name]] style)
-    const lowerTarget = target.toLowerCase();
-    for (const file of app.vault.getMarkdownFiles()) {
-        const baseName = file.basename; // filename without .md
-        if (baseName.toLowerCase() === lowerTarget) return file.path;
-    }
-
-    return null;
+    if (Array.isArray(raw)) return raw.flatMap(parseExclusionTargets);
+    if (typeof raw !== "string") return [];
+    const target = raw
+        .trim()
+        .replace(/^\[\[/, "")
+        .replace(/\]\]$/, "")
+        .replace(/[|#].*$/, "")
+        .trim();
+    return target ? [target] : [];
 }
 
 /**
  * Build a map: filePath → Set<filePath> of exclusion targets.
  * Reads the `duplicate-exclusion` frontmatter key from the metadata cache.
+ *
+ * A bare name stands for every other note of that name. Duplicates often share
+ * their name, so the note that declares the exclusion can be a match itself.
  */
 export function buildExclusionMap(app: App, files: TFile[]): Map<string, Set<string>> {
     const map = new Map<string, Set<string>>();
+    let pathsByName: Map<string, string[]> | null = null;
 
     for (const file of files) {
-        const cache = app.metadataCache.getFileCache(file);
-        const raw = cache?.frontmatter?.["duplicate-exclusion"];
-        if (raw == null) continue;
-
+        const raw: unknown = app.metadataCache.getFileCache(file)?.frontmatter?.["duplicate-exclusion"];
         const targets = parseExclusionTargets(raw);
-        const resolved = new Set<string>();
-        for (const target of targets) {
-            const path = resolveLink(app, target);
-            if (path) resolved.add(path);
-        }
+        if (targets.length === 0) continue;
 
-        if (resolved.size > 0) {
-            map.set(file.path, resolved);
+        pathsByName ??= groupPathsByName(app.vault.getMarkdownFiles());
+        const excluded = new Set<string>();
+        for (const target of targets) {
+            const linked = app.metadataCache.getFirstLinkpathDest(target, file.path);
+            if (linked) excluded.add(linked.path);
+            for (const path of pathsByName.get(target.toLowerCase()) ?? []) excluded.add(path);
         }
+        excluded.delete(file.path);
+        if (excluded.size > 0) map.set(file.path, excluded);
     }
 
     return map;
+}
+
+function groupPathsByName(files: TFile[]): Map<string, string[]> {
+    const paths = new Map<string, string[]>();
+    for (const file of files) {
+        const name = file.basename.toLowerCase();
+        const sameName = paths.get(name);
+        if (sameName) sameName.push(file.path);
+        else paths.set(name, [file.path]);
+    }
+    return paths;
 }
 
 /**
