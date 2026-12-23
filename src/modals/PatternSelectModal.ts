@@ -24,7 +24,7 @@ export class PatternSelectModal extends FuzzySuggestModal<string> {
         return pattern;
     }
 
-    onChooseItem(pattern: string, evt: MouseEvent | KeyboardEvent): void {
+    onChooseItem(pattern: string): void {
         this.onChoose(pattern);
     }
 }

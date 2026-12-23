@@ -1,5 +1,5 @@
 import { App, TFile, TFolder } from "obsidian";
-import { normalizeTitle, titleSimilarity, contentSimilarity } from "src/similarity";
+import { normalizeTitle, contentSimilarity } from "src/similarity";
 import { DuplicateCandidate, DuplicateGroup, DuplicateReviewerSettings, ScanProgress } from "src/types";
 
 function yieldToEventLoop(): Promise<void> {

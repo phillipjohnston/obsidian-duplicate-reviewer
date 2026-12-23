@@ -34,10 +34,14 @@ const SETTINGS_KEYS: (keyof DuplicateReviewerSettings)[] = [
     "maxComparisonPanes",
 ];
 
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
 export default class DuplicateReviewerPlugin extends Plugin {
-    settings: DuplicateReviewerSettings;
-    cacheManager: CacheManager;
-    private duplicateReviewView: DuplicateReviewView;
+    settings!: DuplicateReviewerSettings;
+    cacheManager!: CacheManager;
+    private duplicateReviewView: DuplicateReviewView | null = null;
     // One controller per in-flight scan, keyed by folder path
     private scanControllers: Map<string, AbortController> = new Map();
 
@@ -87,7 +91,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
                         item.setTitle("Find duplicates in folder")
                             .setIcon("files")
                             .onClick(() => {
-                                this.startDuplicateReview(fileish);
+                                void this.startDuplicateReview(fileish);
                             });
                     });
                 }
@@ -100,7 +104,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             name: "Find duplicates in vault",
             callback: () => {
                 new FolderSelectModal(this.app, this.settings, (folder) => {
-                    this.startDuplicateReview(folder);
+                    void this.startDuplicateReview(folder);
                 }).open();
             },
         });
@@ -110,7 +114,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             name: "Find duplicates by pattern",
             callback: () => {
                 new PatternSelectModal(this.app, this.settings, (pattern) => {
-                    this.startPatternReview(pattern);
+                    void this.startPatternReview(pattern);
                 }).open();
             },
         });
@@ -140,7 +144,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             name: "Open duplicate review pane",
             callback: async () => {
                 await this.activateView();
-                await this.loadMostRecentCache();
+                this.loadMostRecentCache();
             },
         });
 
@@ -149,7 +153,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             name: "Build duplicate cache in background",
             callback: () => {
                 new FolderSelectModal(this.app, this.settings, (folder) => {
-                    this.buildCacheInBackground(folder);
+                    void this.buildCacheInBackground(folder);
                 }).open();
             },
         });
@@ -251,7 +255,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
         }
 
         if (leaf) {
-            workspace.revealLeaf(leaf);
+            await workspace.revealLeaf(leaf);
         }
     }
 
@@ -262,7 +266,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
      * cache entry into it.  Used by "Open duplicate review pane" so that
      * a background-built cache is immediately visible.
      */
-    async loadMostRecentCache(): Promise<void> {
+    loadMostRecentCache(): void {
         if (!this.duplicateReviewView || this.duplicateReviewView.hasData()) return;
 
         const recentPath = this.cacheManager.getMostRecentFolderPath();
@@ -356,7 +360,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             }
         } catch (error) {
             if (controller.signal.aborted) return;
-            new Notice(`Error scanning for duplicates: ${error.message}`);
+            new Notice(`Error scanning for duplicates: ${errorMessage(error)}`);
             console.error("Duplicate scan error:", error);
         } finally {
             this.scanControllers.delete(cacheKey);
@@ -428,7 +432,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
         } catch (error) {
             notice.hide();
             if (controller.signal.aborted) return;
-            new Notice(`Cache build failed: ${error.message}`);
+            new Notice(`Cache build failed: ${errorMessage(error)}`);
             console.error("Cache build error:", error);
         } finally {
             this.scanControllers.delete(cacheKey);
@@ -483,7 +487,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
 
             new Notice(`Found ${matchingFiles.length} files matching "${pattern}".`);
         } catch (error) {
-            new Notice(`Error during pattern search: ${error.message}`);
+            new Notice(`Error during pattern search: ${errorMessage(error)}`);
             console.error("Pattern search error:", error);
         }
     }
@@ -516,7 +520,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
 
             new Notice(`Merged ${files.length} files into "${primary.basename}". ${rest.length} file(s) moved to trash.`);
         } catch (error) {
-            new Notice(`Merge failed: ${error.message}`);
+            new Notice(`Merge failed: ${errorMessage(error)}`);
             console.error("Merge error:", error);
         }
     }

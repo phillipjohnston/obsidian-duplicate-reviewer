@@ -62,7 +62,7 @@ export class FolderSelectModal extends FuzzySuggestModal<TFolder> {
         return folder.path;
     }
 
-    onChooseItem(folder: TFolder, evt: MouseEvent | KeyboardEvent): void {
+    onChooseItem(folder: TFolder): void {
         this.onChoose(folder);
     }
 }

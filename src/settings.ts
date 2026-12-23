@@ -1,6 +1,5 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
 import type DuplicateReviewerPlugin from "./main";
-import { DuplicateReviewerSettings, DEFAULT_SETTINGS } from "./types";
 
 export class DuplicateReviewerSettingTab extends PluginSettingTab {
     plugin: DuplicateReviewerPlugin;

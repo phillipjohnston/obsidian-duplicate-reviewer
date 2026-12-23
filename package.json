@@ -5,7 +5,10 @@
     "main": "main.js",
     "scripts": {
         "build": "node esbuild.config.mjs production",
-        "dev": "node esbuild.config.mjs"
+        "dev": "node esbuild.config.mjs",
+        "typecheck": "tsc --noEmit",
+        "lint": "npm run typecheck && eslint --ext .ts src tests",
+        "test": "node tests/run.mjs"
     },
     "keywords": [
         "obsidian",
@@ -15,9 +18,14 @@
     "author": "Phillip Johnston",
     "license": "MIT",
     "devDependencies": {
+        "@types/js-yaml": "^4.0.9",
         "@types/node": "^20.4.10",
+        "@typescript-eslint/eslint-plugin": "^6.21.0",
+        "@typescript-eslint/parser": "^6.21.0",
         "builtin-modules": "^3.3.0",
         "esbuild": "^0.27.1",
+        "eslint": "^8.57.1",
+        "js-yaml": "^4.3.3",
         "obsidian": "^1.4.0",
         "tslib": "2.6.1",
         "typescript": "5.1.6"

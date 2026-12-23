@@ -104,7 +104,7 @@ export class DuplicateReviewView extends ItemView {
         // Elements don't exist yet — find the scanning container and build them
         const contentEl = this.containerEl.children[1];
         if (!contentEl) return;
-        const scanningEl = contentEl.querySelector(".duplicate-review-scanning") as HTMLDivElement | null;
+        const scanningEl = contentEl.querySelector<HTMLDivElement>(".duplicate-review-scanning");
         if (!scanningEl) return;
 
         // Replace the static text with a label + bar
@@ -197,16 +197,15 @@ export class DuplicateReviewView extends ItemView {
         const groupsEl = rootEl.createDiv("duplicate-review-groups nav-folder mod-root");
         const childrenEl = groupsEl.createDiv("nav-folder-children");
 
-        for (let i = 0; i < this.groups.length; i++) {
-            const group = this.groups[i];
+        for (const group of this.groups) {
             if (group.files.length <= 1) {
                 continue; // Skip resolved groups
             }
-            this.renderGroup(childrenEl, group, i);
+            this.renderGroup(childrenEl, group);
         }
     }
 
-    private renderGroup(parentEl: HTMLElement, group: DuplicateGroup, index: number): void {
+    private renderGroup(parentEl: HTMLElement, group: DuplicateGroup): void {
         const isExpanded = this.expandedGroups.has(group.normalizedTitle);
 
         const folderEl = parentEl.createDiv("nav-folder");
@@ -248,30 +247,28 @@ export class DuplicateReviewView extends ItemView {
         if (group.files.length >= 2 && group.files.length <= this.plugin.settings.maxComparisonPanes) {
             const compareBtn = folderTitleEl.createDiv("duplicate-review-compare-btn");
             compareBtn.setText("Compare");
-            compareBtn.addEventListener("click", async (e) => {
+            compareBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                await this.plugin.openMultiPaneComparison(group.files);
+                void this.plugin.openMultiPaneComparison(group.files);
             });
         }
 
         // Merge button
         const mergeBtn = folderTitleEl.createDiv("duplicate-review-merge-btn");
         mergeBtn.setText("Merge");
-        mergeBtn.addEventListener("click", async (e) => {
+        mergeBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            await this.plugin.mergeGroup(group.files);
-            this.groups = this.groups.filter((g) => g !== group);
-            this.redraw();
+            void this.plugin.mergeGroup(group.files).then(() => this.removeGroup(group));
         });
 
         // Dismiss button (persists to ignore list)
         const dismissBtn = folderTitleEl.createDiv("duplicate-review-dismiss-btn");
         dismissBtn.setText("Dismiss");
-        dismissBtn.addEventListener("click", async (e) => {
+        dismissBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            await this.plugin.dismissGroup(group.files.map((f) => f.path));
-            this.groups = this.groups.filter((g) => g !== group);
-            this.redraw();
+            void this.plugin
+                .dismissGroup(group.files.map((f) => f.path))
+                .then(() => this.removeGroup(group));
         });
 
         // × button (remove from view only, no persistence)
@@ -279,14 +276,18 @@ export class DuplicateReviewView extends ItemView {
         closeBtn.setText("×");
         closeBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            this.groups = this.groups.filter((g) => g !== group);
-            this.redraw();
+            this.removeGroup(group);
         });
 
         // Files in this group
         for (const file of group.files) {
             this.renderFile(childrenEl, file);
         }
+    }
+
+    private removeGroup(group: DuplicateGroup): void {
+        this.groups = this.groups.filter((g) => g !== group);
+        this.redraw();
     }
 
     private renderFile(parentEl: HTMLElement, file: TFile): void {
@@ -299,9 +300,9 @@ export class DuplicateReviewView extends ItemView {
         navFileTitle.setAttribute("aria-label", file.path);
 
         // Click to open
-        navFileTitle.addEventListener("click", async (e) => {
+        navFileTitle.addEventListener("click", (e) => {
             e.preventDefault();
-            await this.app.workspace.getLeaf().openFile(file);
+            void this.app.workspace.getLeaf().openFile(file);
         });
 
         // Right-click context menu
