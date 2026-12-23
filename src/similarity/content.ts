@@ -3,7 +3,7 @@ import { jaccard } from "./jaccard";
 /** The distinct words in the first maxChars characters after the frontmatter. */
 export function contentWords(content: string, maxChars: number): Set<string> {
     const body = extractBody(content).substring(0, maxChars);
-    return new Set(body.toLowerCase().match(/\w+/g) ?? []);
+    return new Set(body.toLowerCase().match(/[\p{L}\p{M}\p{N}_]+/gu) ?? []);
 }
 
 /**
@@ -22,12 +22,5 @@ export function contentSimilarity(
  * Extract the body content after YAML frontmatter.
  */
 function extractBody(content: string): string {
-    if (content.startsWith("---")) {
-        const parts = content.split("---");
-        if (parts.length >= 3) {
-            // Join everything after the second '---'
-            return parts.slice(2).join("---").trim();
-        }
-    }
-    return content.trim();
+    return content.replace(/^---\r?\n(?:[\s\S]*?\n)?---[ \t]*(?:\r?\n|$)/, "").trim();
 }

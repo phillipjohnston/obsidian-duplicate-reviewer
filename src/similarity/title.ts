@@ -1,27 +1,31 @@
 import { jaccard } from "./jaccard";
 
+/** Index prefixes such as "EAD0001", "[EAD0043]", "250.25" or "221.24.85". */
+const INDEX_PREFIX = /^(?:\[?[A-Z]{2,4}\d+\]?\s*)?(?:\d+(?:\.\d+)+\s*)?/;
+
 /**
  * Normalize a title for comparison.
  * Removes common prefixes, punctuation, and converts to lowercase.
  */
 export function normalizeTitle(title: string): string {
-    let normalized = title;
+    const name = title.replace(/\.md$/i, "");
+    // A title that is only an index ("TLWS68", "399.2024") is compared as it is
+    return cleanWords(name.replace(INDEX_PREFIX, "")) || cleanWords(name);
+}
 
-    // Remove file extension
-    normalized = normalized.replace(/\.md$/i, "");
-
-    // Remove common index prefixes like "EAD0001" or "250.25"
-    normalized = normalized.replace(/^\[?[A-Z]{2,4}\d+\]?\s*/, "");
-    normalized = normalized.replace(/^\d+\.\d+\s*/, "");
-
-    // Convert to lowercase and remove punctuation
-    normalized = normalized.toLowerCase();
-    normalized = normalized.replace(/[^\w\s]/g, "");
-
-    // Normalize whitespace
-    normalized = normalized.split(/\s+/).filter(Boolean).join(" ");
-
-    return normalized;
+/** Lowercase, drop accents and punctuation, and collapse whitespace. */
+function cleanWords(text: string): string {
+    const words = text
+        .normalize("NFKD")
+        .toLowerCase()
+        // Keep the + and # that tell "C++" and "C#" from "C"
+        .replace(/(?<![\p{L}\p{N}+#])[+#]+|[+#]+(?=[\p{L}\p{N}])|[^\p{L}\p{N}_\s+#]/gu, "");
+    // Next to a Latin title, other scripts are usually a translation of it:
+    // "Mapo Tofu (麻婆豆腐)" should match "Mapo Tofu"
+    const latin = /\p{Script=Latin}/u.test(words)
+        ? words.replace(/(?!\p{Script=Latin})\p{L}/gu, "")
+        : words;
+    return latin.split(/\s+/).filter(Boolean).join(" ");
 }
 
 /** The distinct words of a normalized title. */
