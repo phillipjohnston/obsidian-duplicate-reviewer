@@ -231,3 +231,13 @@
     margin-bottom: 12px;
     padding: 6px 0;
 }
+
+/* Merge confirmation */
+.duplicate-review-merge-target {
+    font-weight: var(--font-semibold);
+}
+
+.duplicate-review-merge-sources {
+    max-height: 40vh;
+    overflow-y: auto;
+}

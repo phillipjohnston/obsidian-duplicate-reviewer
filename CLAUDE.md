@@ -57,7 +57,7 @@ User trigger (context menu on folder, or command palette)
 
 - **YAML frontmatter exclusions**: A note can declare `duplicate-exclusion: [[Other Note]]` in its frontmatter to suppress pairing with that note. The exclusion is bidirectional — if A excludes B, the pair is filtered regardless of B's frontmatter. A bare name covers every other note of that name; a link with a path covers only that note.
 
-- **Merge** (`merge.ts`): merges into the first note listed. Order matters: write the merged note, then update links and canvas cards in other files, then trash the others, each only if unchanged since it was read. Any failure leaves the remaining notes in place. Frontmatter is combined from its source lines, not re-serialized, so formatting and values such as `0012` survive; anything that cannot be combined is shown in a `yaml` block above the appended text.
+- **Merge** (`merge.ts`): merges into the first note listed, after `MergeConfirmModal` has asked. Order matters: write the merged note, then update links and canvas cards in other files, then trash the others, each only if unchanged since it was read. Any failure leaves the remaining notes in place. Frontmatter is combined from its source lines, not re-serialized, so formatting and values such as `0012` survive; anything that cannot be combined is shown in a `yaml` block above the appended text.
 
 ### File responsibilities
 
@@ -65,6 +65,7 @@ User trigger (context menu on folder, or command palette)
 |---|---|
 | `src/main.ts` | Plugin lifecycle, command/event registration, scan orchestration, saving |
 | `src/merge.ts` | `mergeNotes()` — combine text and frontmatter, redirect links, trash the merged notes |
+| `src/modals/MergeConfirmModal.ts` | Asks before a merge; shows the note that is kept and the ones to be trashed |
 | `src/data-store.ts` | `DataStore` — serialized access to `data.json` |
 | `src/dismissals.ts` | `Dismissals` — lookup and rename tracking of dismissed groups |
 | `src/cache.ts` | `CacheManager` — store/validate scan results; invalidation by vault events |

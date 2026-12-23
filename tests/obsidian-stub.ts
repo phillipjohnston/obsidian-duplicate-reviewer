@@ -134,6 +134,23 @@ export class ItemView {
     registerEvent(): void {}
 }
 
+export class Modal {
+    /** The one opened last, or null once it is closed. */
+    static current: Modal | null = null;
+    contentEl = new FakeElement();
+    constructor(public app: unknown) {}
+    onOpen(): void {}
+    onClose(): void {}
+    open(): void {
+        Modal.current = this;
+        this.onOpen();
+    }
+    close(): void {
+        Modal.current = null;
+        this.onClose();
+    }
+}
+
 export class TextFileView {}
 export class PluginSettingTab {}
 export class FuzzySuggestModal {}

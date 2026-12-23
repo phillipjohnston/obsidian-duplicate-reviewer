@@ -1,5 +1,6 @@
 import { ItemView, WorkspaceLeaf, Menu, TFile } from "obsidian";
 import type DuplicateReviewerPlugin from "src/main";
+import { MergeConfirmModal } from "src/modals/MergeConfirmModal";
 import { withoutMissingFiles } from "src/scanner";
 import { DuplicateGroup, ScanProgress } from "src/types";
 
@@ -285,9 +286,13 @@ export class DuplicateReviewView extends ItemView {
         mergeBtn.setText("Merge");
         mergeBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            void this.plugin
-                .mergeGroup(group.files)
-                .then(() => this.keepGroups(withoutMissingFiles(this.app, this.groups)));
+            // The same list for the question and the merge, whatever happens to the group meanwhile
+            const files = [...group.files];
+            new MergeConfirmModal(this.app, files, () => {
+                void this.plugin
+                    .mergeGroup(files)
+                    .then(() => this.keepGroups(withoutMissingFiles(this.app, this.groups)));
+            }).open();
         });
 
         // Dismiss button (persists to ignore list)

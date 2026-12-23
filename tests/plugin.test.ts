@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { TFolder } from "obsidian";
 import DuplicateReviewerPlugin from "src/main";
+import { Modal } from "./obsidian-stub";
 import type { FakeElement } from "./obsidian-stub";
 import { FakeVault } from "./fake-app";
 
@@ -129,8 +130,36 @@ describe("merge button", () => {
     async function review(vault: FakeVault) {
         const started = await startPlugin(vault);
         await started.plugin.startDuplicateReview(root);
-        return { ...started, merge: () => started.pane().all("duplicate-review-merge-btn")[0].click() };
+        const click = () => started.pane().all("duplicate-review-merge-btn")[0].click();
+        const merge = () => {
+            click();
+            dialog().all("mod-warning")[0].click();
+        };
+        return { ...started, click, merge };
     }
+
+    function dialog(): FakeElement {
+        assert.ok(Modal.current, "no dialog is open");
+        return Modal.current.contentEl;
+    }
+
+    it("asks first, and shows which note is kept", async () => {
+        const vault = new FakeVault({ "a/X.md": "one", "b/X.md": "two", "c/X.md": "three" });
+        const { click, groups } = await review(vault);
+        click();
+        assert.deepEqual(dialog().all("duplicate-review-merge-target").map((e) => e.text), ["a/X.md"]);
+        assert.deepEqual(
+            dialog().all("duplicate-review-merge-sources")[0].children.map((e) => e.text),
+            ["b/X.md", "c/X.md"]
+        );
+
+        dialog().all("mod-cancel")[0].click();
+        await settle();
+        assert.equal(Modal.current, null);
+        assert.equal(vault.text("a/X.md"), "one");
+        assert.deepEqual(vault.trashed, []);
+        assert.deepEqual(groups(), ["X (3 files)"]);
+    });
 
     it("ignores a second click while the merge is running", async () => {
         const vault = new FakeVault({ "a/X.md": "one", "b/X.md": "two" });
