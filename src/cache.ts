@@ -194,7 +194,6 @@ export class CacheManager {
                 normalizedTitle: sg.normalizedTitle,
                 originalTitles: new Set(sg.originalTitles),
                 files,
-                candidates: [], // not persisted; not needed for display
             });
         }
 

@@ -476,7 +476,6 @@ export default class DuplicateReviewerPlugin extends Plugin {
                     normalizedTitle: pattern.toLowerCase(),
                     originalTitles: new Set(matchingFiles.map((f) => f.basename)),
                     files: matchingFiles,
-                    candidates: [],
                 });
             }
 

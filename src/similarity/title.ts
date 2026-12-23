@@ -1,3 +1,5 @@
+import { jaccard } from "./jaccard";
+
 /**
  * Normalize a title for comparison.
  * Removes common prefixes, punctuation, and converts to lowercase.
@@ -22,26 +24,15 @@ export function normalizeTitle(title: string): string {
     return normalized;
 }
 
+/** The distinct words of a normalized title. */
+export function titleWords(title: string): Set<string> {
+    return new Set(normalizeTitle(title).split(" ").filter(Boolean));
+}
+
 /**
  * Calculate similarity between two titles using Jaccard similarity on words.
  * Returns a value between 0 and 1.
  */
 export function titleSimilarity(title1: string, title2: string): number {
-    const norm1 = normalizeTitle(title1);
-    const norm2 = normalizeTitle(title2);
-
-    const words1 = new Set(norm1.split(/\s+/).filter(Boolean));
-    const words2 = new Set(norm2.split(/\s+/).filter(Boolean));
-
-    if (words1.size === 0 || words2.size === 0) {
-        return 0.0;
-    }
-
-    // Calculate intersection
-    const intersection = new Set([...words1].filter((x) => words2.has(x)));
-
-    // Calculate union
-    const union = new Set([...words1, ...words2]);
-
-    return intersection.size / union.size;
+    return jaccard(titleWords(title1), titleWords(title2));
 }

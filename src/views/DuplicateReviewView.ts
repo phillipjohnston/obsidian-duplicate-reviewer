@@ -91,8 +91,7 @@ export class DuplicateReviewView extends ItemView {
             progress.stage === "collecting" ? "Collecting files…" :
             progress.stage === "comparing" ? "Comparing titles…" :
             progress.stage === "refining"   ? "Refining with content…" :
-            progress.stage === "grouping"   ? "Grouping results…" :
-                                              "Done";
+                                              "Grouping results…";
 
         // If elements already exist, update in place
         if (this.progressLabel && this.progressBarFill) {

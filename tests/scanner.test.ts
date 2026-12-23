@@ -56,6 +56,17 @@ describe("title scan and grouping", () => {
 });
 
 describe("content refinement", () => {
+    it("reads each note once, however many pairs it is in", async () => {
+        const files = Array.from({ length: 10 }, (_, i) => makeFile(`${i}/X.md`));
+        const { app, reads } = makeScanApp(files, {
+            contents: Object.fromEntries(files.map((f) => [f.path, "text"])),
+        });
+        const pairs = await findTitleDuplicates(files, 0.8);
+        assert.equal(pairs.length, 45);
+        await refineWithContent(app, pairs, 0.6, 1000);
+        assert.equal(reads.length, 10);
+    });
+
     it("scores pairs and survives unreadable files", async () => {
         const files = [makeFile("a/X.md"), makeFile("b/X.md"), makeFile("c/X.md")];
         const { app } = makeScanApp(files, { contents: { "a/X.md": "one two", "b/X.md": "one two" } });
@@ -90,5 +101,11 @@ describe("shouldSkipPath", () => {
         assert.equal(shouldSkipPath("998 Readwise/Articles/X.md", ["998 Readwise"]), true);
         assert.equal(shouldSkipPath("a/.hidden/X.md", []), true);
         assert.equal(shouldSkipPath("a/X.md", ["998 Readwise"]), false);
+    });
+
+    it("matches whole folder names, not parts of them", () => {
+        assert.equal(shouldSkipPath("git/A .gitmessage template.md", [".git"]), false);
+        assert.equal(shouldSkipPath("Meta/tools-old/X.md", ["Meta/tools"]), false);
+        assert.equal(shouldSkipPath("Meta/tools/sub/X.md", ["Meta/tools/"]), true);
     });
 });

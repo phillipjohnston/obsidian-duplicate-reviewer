@@ -1,4 +1,5 @@
 import { App, FuzzySuggestModal, TFolder } from "obsidian";
+import { shouldSkipPath } from "src/scanner";
 import { DuplicateReviewerSettings } from "src/types";
 
 export class FolderSelectModal extends FuzzySuggestModal<TFolder> {
@@ -21,16 +22,7 @@ export class FolderSelectModal extends FuzzySuggestModal<TFolder> {
         const ignoredFolders = this.settings.ignoredFolders;
 
         const collectFolders = (folder: TFolder) => {
-            // Skip ignored folders
-            const shouldSkip = ignoredFolders.some((ignore) =>
-                folder.path.includes(ignore)
-            );
-            if (shouldSkip) {
-                return;
-            }
-
-            // Skip hidden folders
-            if (folder.name.startsWith(".")) {
+            if (shouldSkipPath(folder.path, ignoredFolders)) {
                 return;
             }
 

@@ -1,27 +1,37 @@
 import { App, TFile, TFolder } from "obsidian";
-import { normalizeTitle, contentSimilarity } from "src/similarity";
+import { contentWords, jaccard, normalizeTitle, titleWords } from "src/similarity";
 import { DuplicateCandidate, DuplicateGroup, DuplicateReviewerSettings, ScanProgress } from "src/types";
 
-function yieldToEventLoop(): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, 0));
+/** Longest stretch of work between two chances for the UI to run. */
+const WORK_SLICE_MS = 12;
+
+/**
+ * Returns a function that lets the event loop run once the current slice of
+ * work is used up, and resolves to true when it did.
+ *
+ * Yielding on every item instead would cost far more than the scan itself:
+ * browsers hold nested timers to at least 4 ms each.
+ */
+function createYielder(): () => Promise<boolean> {
+    let sliceStart = performance.now();
+    return async () => {
+        if (performance.now() - sliceStart < WORK_SLICE_MS) return false;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        sliceStart = performance.now();
+        return true;
+    };
 }
 
 /**
- * Check if a file path should be skipped based on ignored folders.
+ * Check if a path should be skipped: inside (or equal to) an ignored folder,
+ * or below a hidden one. Ignored folders match whole path segments.
  */
 export function shouldSkipPath(path: string, ignoredFolders: string[]): boolean {
-    for (const ignore of ignoredFolders) {
-        if (path.includes(ignore)) {
-            return true;
-        }
-    }
-    const parts = path.split("/");
-    for (const part of parts) {
-        if (part.startsWith(".")) {
-            return true;
-        }
-    }
-    return false;
+    const bounded = `/${path}/`;
+    return bounded.includes("/.") || ignoredFolders.some((folder) => {
+        const name = folder.replace(/^\/+|\/+$/g, "");
+        return name !== "" && bounded.includes(`/${name}/`);
+    });
 }
 
 /**
@@ -40,21 +50,14 @@ export function collectMarkdownFiles(
 }
 
 /**
- * Compute the normalised word set for a filename (the unit the inverted index keys on).
- */
-function wordSet(basename: string): Set<string> {
-    const norm = normalizeTitle(basename);
-    return new Set(norm.split(/\s+/).filter(Boolean));
-}
-
-/**
- * Find potential duplicate notes using an inverted-index single-pass algorithm.
+ * Find pairs of notes whose titles are at least `titleThreshold` similar
+ * (Jaccard index of the normalized title words).
  *
- * For each file processed, its words are looked up in the index to find
- * previously-seen files that share at least one word.  Only those candidate
- * pairs are scored with full Jaccard similarity — the vast majority of the
- * vault never needs to be compared at all.  Yields to the event loop after
- * every file so Obsidian stays responsive on large vaults.
+ * Uses prefix filtering to avoid comparing every pair. With each title's words
+ * ordered from rarest to most common, two titles can only reach the threshold
+ * if they share one of their first `size - ceil(threshold * size) + 1` words.
+ * Indexing and looking up just those words finds the same pairs while skipping
+ * the huge buckets of words like "the" and "notes".
  */
 export async function findTitleDuplicates(
     files: TFile[],
@@ -62,65 +65,56 @@ export async function findTitleDuplicates(
     signal?: AbortSignal,
     onProgress?: (progress: ScanProgress) => void
 ): Promise<DuplicateCandidate[]> {
-    const duplicates: DuplicateCandidate[] = [];
+    const yieldIfNeeded = createYielder();
 
-    // inverted index: normalised word → indices into `files` already processed
+    const wordSets: Set<string>[] = [];
+    const frequency = new Map<string, number>();
+    for (const file of files) {
+        const words = titleWords(file.basename);
+        wordSets.push(words);
+        for (const w of words) frequency.set(w, (frequency.get(w) ?? 0) + 1);
+        if ((await yieldIfNeeded()) && signal?.aborted) return [];
+    }
+
+    const duplicates: DuplicateCandidate[] = [];
+    // word → indices of the files already processed that have it in their prefix
     const index = new Map<string, number[]>();
-    // pre-computed word sets, keyed by file index
-    const wordSets = new Map<number, Set<string>>();
+    // the last file each file was considered against, to score a pair only once
+    const lastSeenBy = new Int32Array(files.length).fill(-1);
 
     for (let i = 0; i < files.length; i++) {
         if (signal?.aborted) break;
 
-        const file = files[i];
-        const words = wordSet(file.basename);
-        wordSets.set(i, words);
+        const words = wordSets[i];
+        const byRarity = [...words].sort((a, b) =>
+            frequency.get(a)! - frequency.get(b)! || (a < b ? -1 : 1)
+        );
+        // The epsilon keeps rounding (0.55 * 20 > 11) from shortening the prefix
+        const required = Math.ceil(titleThreshold * words.size - 1e-9);
+        const prefix = byRarity.slice(0, words.size - required + 1);
 
-        // Collect candidate indices: files already in the index that share ≥1 word
-        const candidateIndices = new Set<number>();
-        for (const w of words) {
+        const matches: { index: number; similarity: number }[] = [];
+        for (const w of prefix) {
+            for (const j of index.get(w) ?? []) {
+                if (lastSeenBy[j] === i) continue;
+                lastSeenBy[j] = i;
+                const similarity = jaccard(words, wordSets[j]);
+                if (similarity >= titleThreshold) matches.push({ index: j, similarity });
+            }
+        }
+        matches.sort((a, b) => a.index - b.index);
+        for (const { index: j, similarity } of matches) {
+            duplicates.push({ file1: files[j], file2: files[i], titleSimilarity: similarity });
+        }
+
+        for (const w of prefix) {
             const bucket = index.get(w);
-            if (bucket) {
-                for (const idx of bucket) {
-                    candidateIndices.add(idx);
-                }
-            }
+            if (bucket) bucket.push(i);
+            else index.set(w, [i]);
         }
 
-        // Score only the candidates
-        for (const j of candidateIndices) {
-            const otherWords = wordSets.get(j)!;
-            // Jaccard on pre-computed word sets (same logic as titleSimilarity)
-            let intersectionCount = 0;
-            for (const w of words) {
-                if (otherWords.has(w)) intersectionCount++;
-            }
-            const unionSize = words.size + otherWords.size - intersectionCount;
-            const sim = unionSize === 0 ? 0 : intersectionCount / unionSize;
-
-            if (sim >= titleThreshold) {
-                duplicates.push({
-                    file1: files[j],
-                    file2: file,
-                    titleSimilarity: sim,
-                });
-            }
-        }
-
-        // Insert this file into the index
-        for (const w of words) {
-            let bucket = index.get(w);
-            if (!bucket) {
-                bucket = [];
-                index.set(w, bucket);
-            }
-            bucket.push(i);
-        }
-
-        // Yield + progress every file
-        await yieldToEventLoop();
-        if (onProgress) {
-            onProgress({ stage: "comparing", current: i + 1, total: files.length });
+        if (await yieldIfNeeded()) {
+            onProgress?.({ stage: "comparing", current: i + 1, total: files.length });
         }
     }
 
@@ -139,34 +133,38 @@ export async function refineWithContent(
     signal?: AbortSignal,
     onProgress?: (progress: ScanProgress) => void
 ): Promise<DuplicateCandidate[]> {
+    const yieldIfNeeded = createYielder();
     const refined: DuplicateCandidate[] = [];
+
+    // A note in a group of n takes part in n - 1 pairs; read and split it once
+    const wordsByPath = new Map<string, Promise<Set<string> | null>>();
+    const wordsOf = (file: TFile): Promise<Set<string> | null> => {
+        let words = wordsByPath.get(file.path);
+        if (!words) {
+            words = app.vault.cachedRead(file).then(
+                (content) => contentWords(content, maxChars),
+                () => null
+            );
+            wordsByPath.set(file.path, words);
+        }
+        return words;
+    };
 
     for (let i = 0; i < candidates.length; i++) {
         if (signal?.aborted) break;
 
         const item = candidates[i];
-        try {
-            const content1 = await app.vault.cachedRead(item.file1);
-            const content2 = await app.vault.cachedRead(item.file2);
+        const words1 = await wordsOf(item.file1);
+        const words2 = await wordsOf(item.file2);
+        const similarity = words1 && words2 ? jaccard(words1, words2) : undefined;
+        refined.push({
+            ...item,
+            contentSimilarity: similarity,
+            likelyDuplicate: similarity !== undefined && similarity >= contentThreshold,
+        });
 
-            const cSim = contentSimilarity(content1, content2, maxChars);
-
-            refined.push({
-                ...item,
-                contentSimilarity: cSim,
-                likelyDuplicate: cSim >= contentThreshold,
-            });
-        } catch {
-            refined.push({
-                ...item,
-                contentSimilarity: undefined,
-                likelyDuplicate: false,
-            });
-        }
-
-        await yieldToEventLoop();
-        if (onProgress) {
-            onProgress({ stage: "refining", current: i + 1, total: candidates.length });
+        if (await yieldIfNeeded()) {
+            onProgress?.({ stage: "refining", current: i + 1, total: candidates.length });
         }
     }
 
@@ -180,39 +178,29 @@ export async function refineWithContent(
 }
 
 /**
- * Group duplicate candidates by normalized title.
+ * Group duplicate candidates by the normalized title of their first file.
  */
 export function groupDuplicates(candidates: DuplicateCandidate[]): DuplicateGroup[] {
-    const titleGroups = new Map<string, DuplicateGroup>();
+    const filesByTitle = new Map<string, Set<TFile>>();
+    // Large groups repeat the same file in many pairs
+    const titles = new Map<TFile, string>();
 
-    for (const candidate of candidates) {
-        const normTitle = normalizeTitle(candidate.file1.basename);
-
-        if (!titleGroups.has(normTitle)) {
-            titleGroups.set(normTitle, {
-                normalizedTitle: normTitle,
-                originalTitles: new Set(),
-                files: [],
-                candidates: [],
-            });
+    for (const { file1, file2 } of candidates) {
+        let title = titles.get(file1);
+        if (title === undefined) {
+            title = normalizeTitle(file1.basename);
+            titles.set(file1, title);
         }
-
-        const group = titleGroups.get(normTitle)!;
-        group.originalTitles.add(candidate.file1.basename);
-        group.originalTitles.add(candidate.file2.basename);
-        group.candidates.push(candidate);
-
-        if (!group.files.some((f) => f.path === candidate.file1.path)) {
-            group.files.push(candidate.file1);
-        }
-        if (!group.files.some((f) => f.path === candidate.file2.path)) {
-            group.files.push(candidate.file2);
-        }
+        const files = filesByTitle.get(title);
+        if (files) files.add(file1).add(file2);
+        else filesByTitle.set(title, new Set([file1, file2]));
     }
 
-    const groups = Array.from(titleGroups.values());
-    groups.sort((a, b) => b.files.length - a.files.length);
-    return groups;
+    return Array.from(filesByTitle, ([normalizedTitle, files]) => ({
+        normalizedTitle,
+        originalTitles: new Set(Array.from(files, (f) => f.basename)),
+        files: [...files],
+    })).sort((a, b) => b.files.length - a.files.length);
 }
 
 /**
@@ -345,9 +333,7 @@ export async function scanForDuplicates(
         return [];
     }
 
-    if (onProgress) {
-        onProgress({ stage: "collecting", current: files.length, total: files.length });
-    }
+    onProgress?.({ stage: "collecting", current: files.length, total: files.length });
 
     let candidates = await findTitleDuplicates(
         files,
@@ -375,15 +361,6 @@ export async function scanForDuplicates(
 
     if (signal?.aborted) return [];
 
-    if (onProgress) {
-        onProgress({ stage: "grouping", current: 0, total: candidates.length });
-    }
-
-    const groups = groupDuplicates(candidates);
-
-    if (onProgress) {
-        onProgress({ stage: "done", current: groups.length, total: groups.length });
-    }
-
-    return groups;
+    onProgress?.({ stage: "grouping", current: 0, total: candidates.length });
+    return groupDuplicates(candidates);
 }

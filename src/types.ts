@@ -12,7 +12,6 @@ export interface DuplicateGroup {
     normalizedTitle: string;
     originalTitles: Set<string>;
     files: TFile[];
-    candidates: DuplicateCandidate[];
 }
 
 export interface DuplicateReviewerSettings {
@@ -58,7 +57,7 @@ export interface CacheEntry {
 }
 
 export interface ScanProgress {
-    stage: "collecting" | "comparing" | "refining" | "grouping" | "done";
+    stage: "collecting" | "comparing" | "refining" | "grouping";
     current: number;
     total: number;
 }
