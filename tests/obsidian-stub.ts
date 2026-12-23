@@ -18,9 +18,10 @@ export class TFolder extends TAbstractFile {
 }
 
 export class Notice {
-    static messages: string[] = [];
+    /** Set by a test that wants to see the notices. */
+    static log: string[] = [];
     constructor(message: string) {
-        Notice.messages.push(message);
+        Notice.log.push(message);
     }
     setMessage(): void {}
     hide(): void {}
@@ -52,3 +53,88 @@ export function parseYaml(text: string): unknown {
 export function stringifyYaml(value: unknown): string {
     return yaml.dump(value);
 }
+
+export class Plugin {
+    /** Stands in for data.json, serialized as Obsidian would. */
+    stored: string | null | undefined = null;
+    commands = new Map<string, () => unknown>();
+    constructor(public app: unknown, public manifest: unknown) {}
+    async loadData(): Promise<unknown> {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        return this.stored ? JSON.parse(this.stored) : this.stored;
+    }
+    async saveData(data: unknown): Promise<void> {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        this.stored = JSON.stringify(data);
+    }
+    addCommand(command: { id: string; callback: () => unknown }): void {
+        this.commands.set(command.id, command.callback);
+    }
+    addSettingTab(): void {}
+    registerEvent(): void {}
+    registerView(type: string, create: (leaf: unknown) => unknown): void {
+        (this.app as { views: Map<string, unknown> }).views.set(type, create);
+    }
+}
+
+/** A DOM element reduced to what the review pane needs. */
+export class FakeElement {
+    children: FakeElement[] = [];
+    listeners = new Map<string, (event: unknown) => void>();
+    style: Record<string, string> = {};
+    innerHTML = "";
+    text = "";
+    constructor(public cls = "") {}
+    get childNodes(): FakeElement[] {
+        return [new FakeElement()];
+    }
+    createDiv(options: string | { cls?: string; text?: string } = {}): FakeElement {
+        return this.createEl("div", typeof options === "string" ? { cls: options } : options);
+    }
+    createEl(_tag: string, options: { cls?: string; text?: string } = {}): FakeElement {
+        const child = new FakeElement(options.cls);
+        child.text = options.text ?? "";
+        this.children.push(child);
+        return child;
+    }
+    empty(): void {
+        this.children = [];
+    }
+    setText(text: string): void {
+        this.text = text;
+    }
+    setAttribute(): void {}
+    addEventListener(name: string, listener: (event: unknown) => void): void {
+        this.listeners.set(name, listener);
+    }
+    onClickEvent(listener: (event: unknown) => void): void {
+        this.addEventListener("click", listener);
+    }
+    /** All elements with this class, in document order. */
+    all(cls: string): FakeElement[] {
+        return this.children.flatMap((c) => [...(c.cls.split(" ").includes(cls) ? [c] : []), ...c.all(cls)]);
+    }
+    querySelector(selector: string): FakeElement | null {
+        return this.all(selector.slice(1))[0] ?? null;
+    }
+    click(): void {
+        this.listeners.get("click")?.({ stopPropagation() {}, preventDefault() {} });
+    }
+}
+
+export class ItemView {
+    contentEl = new FakeElement();
+    app: unknown;
+    constructor(leaf: { app: unknown }) {
+        this.app = leaf.app;
+    }
+    get containerEl(): { children: FakeElement[] } {
+        return { children: [new FakeElement(), this.contentEl] };
+    }
+    registerEvent(): void {}
+}
+
+export class PluginSettingTab {}
+export class FuzzySuggestModal {}
+export class Setting {}
+export class Menu {}

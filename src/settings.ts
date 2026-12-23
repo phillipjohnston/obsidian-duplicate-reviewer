@@ -147,7 +147,7 @@ export class DuplicateReviewerSettingTab extends PluginSettingTab {
         // Dismissals Section
         containerEl.createEl("h3", { text: "Dismissals" });
 
-        const dismissCount = this.plugin.dismissedGroups.length;
+        const dismissCount = this.plugin.dismissals.count;
         containerEl.createDiv({
             cls: "duplicate-review-setting-desc",
             text: `${dismissCount} dismissed group${dismissCount === 1 ? "" : "s"}`,
@@ -169,8 +169,8 @@ export class DuplicateReviewerSettingTab extends PluginSettingTab {
         containerEl.createEl("h3", { text: "Cache" });
 
         const cacheManager = this.plugin.cacheManager;
-        const entryCount = cacheManager ? cacheManager.size : 0;
-        const lastBuilt = cacheManager ? cacheManager.lastBuilt : null;
+        const entryCount = cacheManager.size;
+        const lastBuilt = cacheManager.lastBuilt;
         const lastBuiltStr = lastBuilt
             ? new Date(lastBuilt).toLocaleString()
             : "never";
@@ -187,10 +187,8 @@ export class DuplicateReviewerSettingTab extends PluginSettingTab {
                 button
                     .setButtonText("Clear cache")
                     .onClick(async () => {
-                        if (cacheManager) {
-                            cacheManager.clear();
-                            await cacheManager.save();
-                        }
+                        cacheManager.clear();
+                        await this.plugin.saveCache();
                         // Re-render settings to update the status line
                         this.display();
                     })

@@ -1,5 +1,6 @@
 import { ItemView, WorkspaceLeaf, Menu, TFile } from "obsidian";
 import type DuplicateReviewerPlugin from "src/main";
+import { withoutMissingFiles } from "src/scanner";
 import { DuplicateGroup, ScanProgress } from "src/types";
 
 export const DUPLICATE_REVIEW_VIEW_TYPE = "duplicate-review-view";
@@ -10,13 +11,15 @@ export class DuplicateReviewView extends ItemView {
     private plugin: DuplicateReviewerPlugin;
     private groups: DuplicateGroup[] = [];
     private expandedGroups: Set<string> = new Set();
-    private currentGroupIndex: number = 0;
+    // The group that "next" and "previous" move from; -1 is before the first
+    private currentGroupIndex: number = -1;
     private scanInProgress: boolean = false;
+    private message: string | null = null;
+    private refreshTimer: number | null = null;
     private currentFolder: string = "";
     private resultFromCache: boolean = false;
 
     // Live-updated progress bar elements (kept across updateProgress calls)
-    private progressBarTrack: HTMLDivElement | null = null;
     private progressBarFill: HTMLDivElement | null = null;
     private progressLabel: HTMLDivElement | null = null;
 
@@ -28,6 +31,37 @@ export class DuplicateReviewView extends ItemView {
     /** True once the view has been populated with a folder (even if 0 groups). */
     public hasData(): boolean {
         return this.currentFolder !== "";
+    }
+
+    /** The folder or pattern the view shows results for. */
+    public get folder(): string {
+        return this.currentFolder;
+    }
+
+    public get isScanning(): boolean {
+        return this.scanInProgress;
+    }
+
+    protected onOpen(): Promise<void> {
+        this.registerEvent(this.app.vault.on("delete", () => this.refreshSoon()));
+        this.registerEvent(this.app.vault.on("rename", () => this.refreshSoon()));
+        this.redraw();
+        return Promise.resolve();
+    }
+
+    protected onClose(): Promise<void> {
+        if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+        this.refreshTimer = null;
+        return Promise.resolve();
+    }
+
+    /** Drop deleted notes and show new names, once a burst of changes is over. */
+    private refreshSoon(): void {
+        if (this.groups.length === 0) return;
+        this.refreshTimer ??= window.setTimeout(() => {
+            this.refreshTimer = null;
+            this.keepGroups(withoutMissingFiles(this.app, this.groups));
+        }, 200);
     }
 
     public getViewType(): string {
@@ -58,8 +92,9 @@ export class DuplicateReviewView extends ItemView {
     public setGroups(groups: DuplicateGroup[], folderPath: string, fromCache: boolean = false): void {
         this.groups = groups;
         this.currentFolder = folderPath;
-        this.currentGroupIndex = 0;
+        this.currentGroupIndex = -1;
         this.scanInProgress = false;
+        this.message = null;
         this.resultFromCache = fromCache;
         this.clearProgressRefs();
         this.redraw();
@@ -74,6 +109,13 @@ export class DuplicateReviewView extends ItemView {
         this.resultFromCache = false;
         this.groups = [];
         this.clearProgressRefs();
+        this.redraw();
+    }
+
+    /** Show a message in place of results, for instance after a failed scan. */
+    public showMessage(message: string): void {
+        this.setGroups([], this.currentFolder);
+        this.message = message;
         this.redraw();
     }
 
@@ -101,9 +143,7 @@ export class DuplicateReviewView extends ItemView {
         }
 
         // Elements don't exist yet — find the scanning container and build them
-        const contentEl = this.containerEl.children[1];
-        if (!contentEl) return;
-        const scanningEl = contentEl.querySelector<HTMLDivElement>(".duplicate-review-scanning");
+        const scanningEl = this.contentEl.querySelector<HTMLDivElement>(".duplicate-review-scanning");
         if (!scanningEl) return;
 
         // Replace the static text with a label + bar
@@ -112,13 +152,13 @@ export class DuplicateReviewView extends ItemView {
             cls: "duplicate-review-scanning-text",
             text: `${stageLabel} ${pct}%`,
         });
-        this.progressBarTrack = scanningEl.createDiv("duplicate-review-progress-bar");
-        this.progressBarFill = this.progressBarTrack.createDiv("duplicate-review-progress-bar-fill");
+        this.progressBarFill = scanningEl
+            .createDiv("duplicate-review-progress-bar")
+            .createDiv("duplicate-review-progress-bar-fill");
         this.progressBarFill.style.width = `${pct}%`;
     }
 
     private clearProgressRefs(): void {
-        this.progressBarTrack = null;
         this.progressBarFill = null;
         this.progressLabel = null;
     }
@@ -127,7 +167,7 @@ export class DuplicateReviewView extends ItemView {
      * Redraw the view.
      */
     public redraw(): void {
-        const contentEl = this.containerEl.children[1];
+        const { contentEl } = this;
         contentEl.empty();
 
         const rootEl = contentEl.createDiv("duplicate-review-root");
@@ -163,10 +203,12 @@ export class DuplicateReviewView extends ItemView {
         // No results
         if (this.groups.length === 0) {
             const emptyEl = rootEl.createDiv("duplicate-review-empty");
-            emptyEl.createEl("div", {
-                cls: "duplicate-review-empty-text",
-                text: "No duplicates found.",
-            });
+            if (this.hasData()) {
+                emptyEl.createEl("div", {
+                    cls: "duplicate-review-empty-text",
+                    text: this.message ?? "No duplicates found.",
+                });
+            }
             emptyEl.createEl("div", {
                 cls: "duplicate-review-empty-hint",
                 text: "Use the command palette or right-click a folder to scan for duplicates.",
@@ -181,25 +223,11 @@ export class DuplicateReviewView extends ItemView {
             text: `Found ${this.groups.length} groups with ${totalFiles} files`,
         });
 
-        // Progress
-        const resolvedCount = this.groups.filter(
-            (g) => g.files.length <= 1
-        ).length;
-        if (resolvedCount > 0) {
-            summaryEl.createEl("div", {
-                cls: "duplicate-review-progress",
-                text: `${resolvedCount} resolved`,
-            });
-        }
-
         // Groups list
         const groupsEl = rootEl.createDiv("duplicate-review-groups nav-folder mod-root");
         const childrenEl = groupsEl.createDiv("nav-folder-children");
 
         for (const group of this.groups) {
-            if (group.files.length <= 1) {
-                continue; // Skip resolved groups
-            }
             this.renderGroup(childrenEl, group);
         }
     }
@@ -285,7 +313,18 @@ export class DuplicateReviewView extends ItemView {
     }
 
     private removeGroup(group: DuplicateGroup): void {
-        this.groups = this.groups.filter((g) => g !== group);
+        this.keepGroups(this.groups.filter((g) => g.normalizedTitle !== group.normalizedTitle));
+    }
+
+    /**
+     * Show only these groups. If the current one or any before it are gone,
+     * "next" still continues with the first group not visited yet.
+     */
+    private keepGroups(remaining: DuplicateGroup[]): void {
+        const titles = new Set(remaining.map((g) => g.normalizedTitle));
+        const visited = this.groups.slice(0, this.currentGroupIndex + 1);
+        this.currentGroupIndex = visited.filter((g) => titles.has(g.normalizedTitle)).length - 1;
+        this.groups = remaining;
         this.redraw();
     }
 

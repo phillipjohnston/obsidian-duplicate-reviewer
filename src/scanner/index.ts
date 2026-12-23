@@ -204,6 +204,19 @@ export function groupDuplicates(candidates: DuplicateCandidate[]): DuplicateGrou
 }
 
 /**
+ * Look up each group's files in the vault again, and drop the groups that no
+ * longer have two.
+ */
+export function withoutMissingFiles(app: App, groups: DuplicateGroup[]): DuplicateGroup[] {
+    return groups
+        .map(({ normalizedTitle, files }) => {
+            const present = files.flatMap((f) => app.vault.getFileByPath(f.path) ?? []);
+            return { normalizedTitle, originalTitles: new Set(present.map((f) => f.basename)), files: present };
+        })
+        .filter((group) => group.files.length >= 2);
+}
+
+/**
  * Find files matching a pattern (for pattern-based review).
  */
 export function findByPattern(
@@ -299,18 +312,15 @@ export function filterExcludedCandidates(
 // ── full scan ──────────────────────────────────────────────────────────────
 
 /**
- * Full scan for duplicates in a folder.
+ * Full scan for duplicates among the given files.
  */
 export async function scanForDuplicates(
     app: App,
-    folder: TFolder,
+    files: TFile[],
     settings: DuplicateReviewerSettings,
-    refine: boolean = true,
     signal?: AbortSignal,
     onProgress?: (progress: ScanProgress) => void
 ): Promise<DuplicateGroup[]> {
-    const files = collectMarkdownFiles(app, folder, settings.ignoredFolders);
-
     if (files.length < 2) {
         return [];
     }
@@ -330,7 +340,7 @@ export async function scanForDuplicates(
     const exclusionMap = buildExclusionMap(app, files);
     candidates = filterExcludedCandidates(candidates, exclusionMap);
 
-    if (refine && candidates.length > 0) {
+    if (settings.enableContentSimilarity && candidates.length > 0) {
         candidates = await refineWithContent(
             app,
             candidates,

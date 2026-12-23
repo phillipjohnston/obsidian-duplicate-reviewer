@@ -18,10 +18,13 @@ import {
     findByPattern,
     findTitleDuplicates,
     groupDuplicates,
+    withoutMissingFiles,
     buildExclusionMap,
     filterExcludedCandidates,
 } from "./scanner";
 import { CacheManager } from "./cache";
+import { DataStore, PluginData } from "./data-store";
+import { Dismissals } from "./dismissals";
 
 // Keys that live at the top level of data.json alongside the cache
 const SETTINGS_KEYS: (keyof DuplicateReviewerSettings)[] = [
@@ -34,54 +37,54 @@ const SETTINGS_KEYS: (keyof DuplicateReviewerSettings)[] = [
     "maxComparisonPanes",
 ];
 
+function isMarkdown(path: string): boolean {
+    return path.endsWith(".md");
+}
+
+function displayPath(folder: TFolder): string {
+    return folder.path === "/" ? "Entire vault" : folder.path;
+}
+
+function describeGroups(groups: DuplicateGroup[]): string {
+    const files = groups.reduce((sum, g) => sum + g.files.length, 0);
+    return `${groups.length} duplicate groups with ${files} files`;
+}
+
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
 export default class DuplicateReviewerPlugin extends Plugin {
-    settings!: DuplicateReviewerSettings;
-    cacheManager!: CacheManager;
-    private duplicateReviewView: DuplicateReviewView | null = null;
+    settings: DuplicateReviewerSettings = DEFAULT_SETTINGS;
+    dismissals = new Dismissals();
+    cacheManager = new CacheManager(this.app);
+    private store = new DataStore(this);
     // One controller per in-flight scan, keyed by folder path
     private scanControllers: Map<string, AbortController> = new Map();
-
-    // ── dismissal state ──────────────────────────────────────────────────────
-    dismissedGroups: string[][] = [];                 // persisted in data.json
-    private dismissedSet: Set<string> = new Set();    // O(1) lookup (paths joined by \0)
+    // Counts the requests to show something in the pane; only the latest may
+    private viewRequest = 0;
+    // Parts of data.json changed by vault events and not written yet
+    private unsaved: Set<"cache" | "dismissals"> = new Set();
+    private saveTimer: number | null = null;
 
     async onload(): Promise<void> {
-        await this.loadSettings();
-
-        // Initialise cache (load persisted entries from data.json)
-        this.cacheManager = new CacheManager(this, this.app);
-        await this.cacheManager.load();
+        const data = await this.store.load();
+        this.loadSettings(data);
+        this.dismissals = new Dismissals(data["dismissedGroups"]);
+        this.cacheManager.load(data);
 
         // Register the sidebar view
         this.registerView(
             DUPLICATE_REVIEW_VIEW_TYPE,
-            (leaf) => (this.duplicateReviewView = new DuplicateReviewView(leaf, this))
+            (leaf) => new DuplicateReviewView(leaf, this)
         );
 
         // Add settings tab
         this.addSettingTab(new DuplicateReviewerSettingTab(this.app, this));
 
-        // ── vault change events → invalidate cache ────────────────────────
-        const markDirty = (file: TAbstractFile) => {
-            if (file instanceof TFile && file.extension === "md") {
-                this.cacheManager.dirtyPaths.add(file.path);
-            }
-        };
-        this.registerEvent(this.app.vault.on("create", markDirty));
-        this.registerEvent(this.app.vault.on("delete", markDirty));
-        this.registerEvent(this.app.vault.on("modify", markDirty));
-        this.registerEvent(
-            this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
-                if (file instanceof TFile && file.extension === "md") {
-                    this.cacheManager.dirtyPaths.add(file.path);
-                    this.cacheManager.dirtyPaths.add(oldPath);
-                }
-            })
-        );
+        // Before the layout is ready, Obsidian reports every existing file as
+        // created, which would throw away the whole saved cache
+        this.app.workspace.onLayoutReady(() => this.registerVaultEvents());
 
         // ── context menu ───────────────────────────────────────────────────
         this.registerEvent(
@@ -123,9 +126,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             id: "review-next-duplicate-group",
             name: "Review next duplicate group",
             callback: () => {
-                if (this.duplicateReviewView) {
-                    this.duplicateReviewView.nextGroup();
-                }
+                this.getView()?.nextGroup();
             },
         });
 
@@ -133,9 +134,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
             id: "review-previous-duplicate-group",
             name: "Review previous duplicate group",
             callback: () => {
-                if (this.duplicateReviewView) {
-                    this.duplicateReviewView.previousGroup();
-                }
+                this.getView()?.previousGroup();
             },
         });
 
@@ -164,99 +163,118 @@ export default class DuplicateReviewerPlugin extends Plugin {
         for (const ctrl of this.scanControllers.values()) {
             ctrl.abort();
         }
+        void this.saveUnsaved();
         this.app.workspace.detachLeavesOfType(DUPLICATE_REVIEW_VIEW_TYPE);
     }
 
-    // ── settings I/O (coexists with duplicateCache in data.json) ──────────
+    // ── vault events ───────────────────────────────────────────────────────
 
-    async loadSettings(): Promise<void> {
-        const data = await this.loadData();
-        const partial: Record<string, unknown> = {};
-        if (data) {
-            for (const key of SETTINGS_KEYS) {
-                if (key in data) partial[key] = data[key];
-            }
-            // Load persisted dismissals
-            if (Array.isArray(data["dismissedGroups"])) {
-                this.dismissedGroups = data["dismissedGroups"] as string[][];
-            }
-        }
-        this.settings = Object.assign({}, DEFAULT_SETTINGS, partial);
-        this.rebuildDismissalSet();
+    private registerVaultEvents(): void {
+        const onChange = (file: TAbstractFile) => {
+            if (isMarkdown(file.path)) this.invalidateCache(file.path);
+        };
+        this.registerEvent(this.app.vault.on("create", onChange));
+        this.registerEvent(this.app.vault.on("delete", onChange));
+        this.registerEvent(this.app.vault.on("modify", onChange));
+        // Renaming a folder also reports each file in it
+        this.registerEvent(
+            this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
+                if (!isMarkdown(file.path) && !isMarkdown(oldPath)) return;
+                this.invalidateCache(file.path);
+                this.invalidateCache(oldPath);
+                if (this.dismissals.rename(oldPath, file.path)) this.saveSoon("dismissals");
+            })
+        );
+    }
+
+    private invalidateCache(path: string): void {
+        if (this.cacheManager.invalidate(path)) this.saveSoon("cache");
+    }
+
+    // ── persistence (settings, dismissals and cache share data.json) ───────
+
+    private loadSettings(data: PluginData): void {
+        const saved = Object.fromEntries(
+            SETTINGS_KEYS.filter((key) => key in data).map((key) => [key, data[key]])
+        );
+        this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
     }
 
     async saveSettings(): Promise<void> {
-        // Merge settings into existing data so we don't clobber the cache key
-        const data = (await this.loadData()) || {};
-        for (const key of SETTINGS_KEYS) {
-            data[key] = this.settings[key];
-        }
-        await this.saveData(data);
+        await this.store.update((data) => {
+            for (const key of SETTINGS_KEYS) data[key] = this.settings[key];
+        });
     }
 
-    // ── dismissal helpers ───────────────────────────────────────────────────
-
-    /** Rebuild the O(1) lookup set from the persisted array. */
-    private rebuildDismissalSet(): void {
-        this.dismissedSet.clear();
-        for (const group of this.dismissedGroups) {
-            this.dismissedSet.add([...group].sort().join("\0"));
-        }
+    async saveDismissals(): Promise<void> {
+        this.unsaved.delete("dismissals");
+        await this.store.update((data) => {
+            data["dismissedGroups"] = this.dismissals.toJSON();
+        });
     }
+
+    async saveCache(): Promise<void> {
+        this.unsaved.delete("cache");
+        await this.store.update((data) => this.cacheManager.writeTo(data));
+    }
+
+    /** Save after a short delay, so that a burst of vault events is one write. */
+    private saveSoon(part: "cache" | "dismissals"): void {
+        this.unsaved.add(part);
+        this.saveTimer ??= window.setTimeout(() => void this.saveUnsaved(), 1000);
+    }
+
+    private async saveUnsaved(): Promise<void> {
+        if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+        if (this.unsaved.has("cache")) await this.saveCache();
+        if (this.unsaved.has("dismissals")) await this.saveDismissals();
+    }
+
+    // ── dismissals ─────────────────────────────────────────────────────────
 
     /** Persist a group dismissal. */
     public async dismissGroup(paths: string[]): Promise<void> {
-        const sorted = [...paths].sort();
-        this.dismissedGroups.push(sorted);
-        this.dismissedSet.add(sorted.join("\0"));
+        this.dismissals.add(paths);
         await this.saveDismissals();
-    }
-
-    /** Check whether a group (by its file paths) has been dismissed. */
-    public isDismissed(paths: string[]): boolean {
-        return this.dismissedSet.has([...paths].sort().join("\0"));
     }
 
     /** Remove all persisted dismissals. */
     public async clearDismissals(): Promise<void> {
-        this.dismissedGroups = [];
-        this.dismissedSet.clear();
+        this.dismissals.clear();
         await this.saveDismissals();
     }
 
-    /** Write dismissedGroups into data.json without clobbering other keys. */
-    private async saveDismissals(): Promise<void> {
-        const data = (await this.loadData()) || {};
-        data["dismissedGroups"] = this.dismissedGroups;
-        await this.saveData(data);
-    }
-
-    /** Drop any groups whose sorted path set is in the dismissal set. */
-    private filterDismissedGroups(groups: DuplicateGroup[]): DuplicateGroup[] {
-        return groups.filter((g) => !this.isDismissed(g.files.map((f) => f.path)));
+    /**
+     * The groups worth showing: without notes deleted since the scan, and
+     * without groups that were dismissed.
+     */
+    private visibleGroups(groups: DuplicateGroup[]): DuplicateGroup[] {
+        return withoutMissingFiles(this.app, groups).filter(
+            (g) => !this.dismissals.covers(g.files.map((f) => f.path))
+        );
     }
 
     // ── view activation ────────────────────────────────────────────────────
 
-    async activateView(): Promise<void> {
+    private getView(): DuplicateReviewView | null {
+        for (const leaf of this.app.workspace.getLeavesOfType(DUPLICATE_REVIEW_VIEW_TYPE)) {
+            if (leaf.view instanceof DuplicateReviewView) return leaf.view;
+        }
+        return null;
+    }
+
+    async activateView(): Promise<DuplicateReviewView | null> {
         const { workspace } = this.app;
 
-        let leaf: WorkspaceLeaf | null = null;
-        const leaves = workspace.getLeavesOfType(DUPLICATE_REVIEW_VIEW_TYPE);
-
-        if (leaves.length > 0) {
-            leaf = leaves[0];
-        } else {
+        let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(DUPLICATE_REVIEW_VIEW_TYPE)[0] ?? null;
+        if (!leaf) {
             leaf = workspace.getRightLeaf(false);
-            await leaf?.setViewState({
-                type: DUPLICATE_REVIEW_VIEW_TYPE,
-                active: true,
-            });
+            await leaf?.setViewState({ type: DUPLICATE_REVIEW_VIEW_TYPE, active: true });
         }
-
-        if (leaf) {
-            await workspace.revealLeaf(leaf);
-        }
+        // Also loads the view if Obsidian had deferred it
+        if (leaf) await workspace.revealLeaf(leaf);
+        return this.getView();
     }
 
     // ── auto-populate from cache ───────────────────────────────────────────
@@ -267,7 +285,8 @@ export default class DuplicateReviewerPlugin extends Plugin {
      * a background-built cache is immediately visible.
      */
     loadMostRecentCache(): void {
-        if (!this.duplicateReviewView || this.duplicateReviewView.hasData()) return;
+        const view = this.getView();
+        if (!view || view.hasData()) return;
 
         const recentPath = this.cacheManager.getMostRecentFolderPath();
         if (recentPath === null) return;
@@ -279,169 +298,137 @@ export default class DuplicateReviewerPlugin extends Plugin {
 
         const files = collectMarkdownFiles(this.app, folder, this.settings.ignoredFolders);
         const cached = this.cacheManager.get(recentPath, files, this.settings);
-        if (!cached) return;
+        if (cached) view.setGroups(this.visibleGroups(cached), displayPath(folder), true);
+    }
 
-        const displayPath = recentPath === "/" ? "Entire vault" : recentPath;
-        this.duplicateReviewView.setGroups(this.filterDismissedGroups(cached), displayPath, true);
+    // ── scanning ───────────────────────────────────────────────────────────
+
+    /**
+     * Scan a folder and cache the result (unfiltered: dismissals are applied
+     * when showing it). Replaces a running scan of the same folder, whose
+     * promise then resolves to null.
+     */
+    private async scan(
+        folder: TFolder,
+        onProgress: (progress: ScanProgress) => void
+    ): Promise<{ groups: DuplicateGroup[]; stored: boolean } | null> {
+        this.scanControllers.get(folder.path)?.abort();
+        const controller = new AbortController();
+        this.scanControllers.set(folder.path, controller);
+        const ticket = this.cacheManager.beginScan(folder.path);
+
+        try {
+            const settings = { ...this.settings };
+            const files = collectMarkdownFiles(this.app, folder, settings.ignoredFolders);
+            const groups = await scanForDuplicates(this.app, files, settings, controller.signal, onProgress);
+            if (controller.signal.aborted) return null;
+
+            const stored = this.cacheManager.put(ticket, files, groups, settings);
+            if (stored) await this.saveCache();
+            return controller.signal.aborted ? null : { groups, stored };
+        } catch (error) {
+            if (controller.signal.aborted) return null;
+            throw error;
+        } finally {
+            this.cacheManager.endScan(ticket);
+            // A newer scan of the folder may have taken this one's place
+            if (this.scanControllers.get(folder.path) === controller) {
+                this.scanControllers.delete(folder.path);
+            }
+        }
     }
 
     // ── duplicate review (cache-aware) ─────────────────────────────────────
 
     async startDuplicateReview(folder: TFolder): Promise<void> {
-        await this.activateView();
+        const request = ++this.viewRequest;
+        const isCurrent = () => request === this.viewRequest;
+        const folderPath = displayPath(folder);
 
-        const folderPath = folder.path === "/" ? "Entire vault" : folder.path;
-        const cacheKey = folder.path;
+        const view = await this.activateView();
+        if (!isCurrent()) return;
+        view?.showScanning(folderPath);
 
-        // Show scanning state in the view
-        if (this.duplicateReviewView) {
-            this.duplicateReviewView.showScanning(folderPath);
-        }
-
-        // ── cache hit? ─────────────────────────────────────────────────────
         const files = collectMarkdownFiles(this.app, folder, this.settings.ignoredFolders);
-        const cached = this.cacheManager.get(cacheKey, files, this.settings);
+        const cached = this.cacheManager.get(folder.path, files, this.settings);
         if (cached) {
-            const visible = this.filterDismissedGroups(cached);
-            if (this.duplicateReviewView) {
-                this.duplicateReviewView.setGroups(visible, folderPath, true);
-            }
-            if (visible.length === 0) {
-                new Notice("No duplicates found (cached).");
-            } else {
-                const totalFiles = visible.reduce((sum, g) => sum + g.files.length, 0);
-                new Notice(`Found ${visible.length} duplicate groups with ${totalFiles} files (cached).`);
-            }
+            const visible = this.visibleGroups(cached);
+            view?.setGroups(visible, folderPath, true);
+            new Notice(
+                visible.length === 0
+                    ? "No duplicates found (cached)."
+                    : `Found ${describeGroups(visible)} (cached).`
+            );
             return;
         }
-
-        // ── cache miss — run scan ──────────────────────────────────────────
-        // Abort any previous scan for the same folder
-        const prev = this.scanControllers.get(cacheKey);
-        if (prev) prev.abort();
-        const controller = new AbortController();
-        this.scanControllers.set(cacheKey, controller);
 
         new Notice(`Scanning for duplicates in ${folderPath}...`);
 
         try {
-            const onProgress = (progress: ScanProgress) => {
-                if (this.duplicateReviewView) {
-                    this.duplicateReviewView.updateProgress(progress);
-                }
-            };
+            const result = await this.scan(folder, (progress) => {
+                if (isCurrent()) this.getView()?.updateProgress(progress);
+            });
+            // The result is cached even if the pane has moved on to something else
+            if (!result || !isCurrent()) return;
 
-            const groups = await scanForDuplicates(
-                this.app,
-                folder,
-                this.settings,
-                this.settings.enableContentSimilarity,
-                controller.signal,
-                onProgress
-            );
-
-            if (controller.signal.aborted) return;
-
-            // Cache the result (unfiltered — dismissals are a view-layer filter)
-            this.cacheManager.put(cacheKey, files, groups, this.settings);
-            this.cacheManager.clearDirtyPathsForFolder(cacheKey);
-            await this.cacheManager.save();
-
-            const visible = this.filterDismissedGroups(groups);
-            if (this.duplicateReviewView) {
-                this.duplicateReviewView.setGroups(visible, folderPath, false);
-            }
-
-            if (visible.length === 0) {
-                new Notice("No duplicates found.");
-            } else {
-                const totalFiles = visible.reduce((sum, g) => sum + g.files.length, 0);
-                new Notice(`Found ${visible.length} duplicate groups with ${totalFiles} files.`);
-            }
+            const visible = this.visibleGroups(result.groups);
+            this.getView()?.setGroups(visible, folderPath, false);
+            new Notice(visible.length === 0 ? "No duplicates found." : `Found ${describeGroups(visible)}.`);
         } catch (error) {
-            if (controller.signal.aborted) return;
-            new Notice(`Error scanning for duplicates: ${errorMessage(error)}`);
+            const message = `Error scanning for duplicates: ${errorMessage(error)}`;
+            new Notice(message);
             console.error("Duplicate scan error:", error);
-        } finally {
-            this.scanControllers.delete(cacheKey);
+            if (isCurrent()) this.getView()?.showMessage(message);
         }
     }
 
     // ── background cache build ─────────────────────────────────────────────
 
     async buildCacheInBackground(folder: TFolder): Promise<void> {
-        const folderPath = folder.path === "/" ? "Entire vault" : folder.path;
-        const cacheKey = folder.path;
-
-        // Abort any previous scan for the same folder
-        const prev = this.scanControllers.get(cacheKey);
-        if (prev) prev.abort();
-        const controller = new AbortController();
-        this.scanControllers.set(cacheKey, controller);
+        const folderPath = displayPath(folder);
+        // Only touch the pane if it is empty or shows this folder
+        const viewToRefresh = () => {
+            const view = this.getView();
+            return view && (!view.hasData() || view.folder === folderPath) ? view : null;
+        };
 
         // Persistent notice that we update as progress comes in
         const notice = new Notice(`Building cache for ${folderPath}… Collecting files…`, 0);
 
         try {
-            const files = collectMarkdownFiles(this.app, folder, this.settings.ignoredFolders);
-
-            const onProgress = (progress: ScanProgress) => {
-                if (controller.signal.aborted) return;
+            const result = await this.scan(folder, (progress) => {
                 const pct = progress.total > 0
                     ? Math.round((progress.current / progress.total) * 100)
                     : 0;
                 notice.setMessage(`Building cache for ${folderPath}… ${progress.stage} ${pct}%`);
+                viewToRefresh()?.updateProgress(progress);
+            });
+            if (!result) return;
 
-                // If the review pane is open and showing this folder, push progress there too
-                if (this.duplicateReviewView) {
-                    this.duplicateReviewView.updateProgress(progress);
-                }
-            };
-
-            const groups = await scanForDuplicates(
-                this.app,
-                folder,
-                this.settings,
-                this.settings.enableContentSimilarity,
-                controller.signal,
-                onProgress
-            );
-
-            if (controller.signal.aborted) {
-                notice.hide();
-                return;
-            }
-
-            // Persist
-            this.cacheManager.put(cacheKey, files, groups, this.settings);
-            this.cacheManager.clearDirtyPathsForFolder(cacheKey);
-            await this.cacheManager.save();
-
-            notice.hide();
-            const totalFiles = groups.reduce((sum, g) => sum + g.files.length, 0);
+            const found = result.groups.length === 0 ? "no duplicates found" : describeGroups(result.groups);
             new Notice(
-                groups.length === 0
-                    ? `Cache built for ${folderPath}: no duplicates found.`
-                    : `Cache built for ${folderPath}: ${groups.length} groups, ${totalFiles} files.`
+                result.stored
+                    ? `Cache built for ${folderPath}: ${found}.`
+                    : `Scanned ${folderPath}: ${found}. Not cached, because notes changed during the scan.`
             );
-
-            // If the review pane is currently showing this folder, refresh it
-            if (this.duplicateReviewView) {
-                this.duplicateReviewView.setGroups(this.filterDismissedGroups(groups), folderPath, false);
-            }
+            viewToRefresh()?.setGroups(this.visibleGroups(result.groups), folderPath, false);
         } catch (error) {
-            notice.hide();
-            if (controller.signal.aborted) return;
-            new Notice(`Cache build failed: ${errorMessage(error)}`);
+            const message = `Cache build failed: ${errorMessage(error)}`;
+            new Notice(message);
             console.error("Cache build error:", error);
+            // This scan may have replaced one the pane was waiting for
+            const view = viewToRefresh();
+            if (view?.isScanning) view.showMessage(message);
         } finally {
-            this.scanControllers.delete(cacheKey);
+            notice.hide();
         }
     }
 
     // ── pattern review ─────────────────────────────────────────────────────
 
     async startPatternReview(pattern: string): Promise<void> {
+        const request = ++this.viewRequest;
+        const label = `Pattern: ${pattern}`;
         await this.activateView();
 
         new Notice(`Finding notes matching "${pattern}"...`);
@@ -453,9 +440,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
 
             if (matchingFiles.length === 0) {
                 new Notice(`No files found matching "${pattern}".`);
-                if (this.duplicateReviewView) {
-                    this.duplicateReviewView.setGroups([], `Pattern: ${pattern}`, false);
-                }
+                if (request === this.viewRequest) this.getView()?.setGroups([], label, false);
                 return;
             }
 
@@ -479,15 +464,14 @@ export default class DuplicateReviewerPlugin extends Plugin {
                 });
             }
 
-            const visible = this.filterDismissedGroups(groups);
-            if (this.duplicateReviewView) {
-                this.duplicateReviewView.setGroups(visible, `Pattern: ${pattern}`, false);
-            }
-
+            if (request !== this.viewRequest) return;
+            this.getView()?.setGroups(this.visibleGroups(groups), label, false);
             new Notice(`Found ${matchingFiles.length} files matching "${pattern}".`);
         } catch (error) {
-            new Notice(`Error during pattern search: ${errorMessage(error)}`);
+            const message = `Error during pattern search: ${errorMessage(error)}`;
+            new Notice(message);
             console.error("Pattern search error:", error);
+            if (request === this.viewRequest) this.getView()?.showMessage(message);
         }
     }
 

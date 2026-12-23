@@ -1,202 +1,188 @@
 import { App, TFile } from "obsidian";
-import type DuplicateReviewerPlugin from "src/main";
+import type { PluginData } from "src/data-store";
 import {
     CacheEntry,
     DuplicateGroup,
     DuplicateReviewerSettings,
-    SerializedDuplicateGroup,
 } from "src/types";
 
 const CACHE_KEY = "duplicateCache";
 
+/** A scan in progress. Goes stale when a note in its folder changes. */
+export interface ScanTicket {
+    readonly folderPath: string;
+    stale: boolean;
+}
+
+/**
+ * Scan results by folder path, persisted in data.json.
+ *
+ * While Obsidian runs, vault events mark the affected entries stale. Entries
+ * from an earlier session are checked against the number of files, the newest
+ * modification time and the paths they refer to.
+ */
 export class CacheManager {
     private entries: Map<string, CacheEntry> = new Map();
-    dirtyPaths: Set<string> = new Set();
+    private staleFolders: Set<string> = new Set();
+    private activeScans: Set<ScanTicket> = new Set();
 
-    constructor(private plugin: DuplicateReviewerPlugin, private app: App) {}
+    constructor(private app: App) {}
 
     // ── persistence ──────────────────────────────────────────────────────────
 
-    async load(): Promise<void> {
-        const data = await this.plugin.loadData();
-        if (data && data[CACHE_KEY] && typeof data[CACHE_KEY] === "object") {
-            for (const [key, value] of Object.entries(data[CACHE_KEY])) {
-                this.entries.set(key, value as CacheEntry);
-            }
+    load(data: PluginData): void {
+        const saved = data[CACHE_KEY];
+        if (saved && typeof saved === "object") {
+            this.entries = new Map(Object.entries(saved as Record<string, CacheEntry>));
         }
     }
 
-    async save(): Promise<void> {
-        const data = (await this.plugin.loadData()) || {};
-        const serialized: Record<string, CacheEntry> = {};
-        for (const [key, entry] of this.entries) {
-            serialized[key] = entry;
-        }
-        data[CACHE_KEY] = serialized;
-        await this.plugin.saveData(data);
+    /** Write the usable entries into the plugin data. */
+    writeTo(data: PluginData): void {
+        data[CACHE_KEY] = Object.fromEntries(
+            [...this.entries].filter(([folderPath]) => !this.staleFolders.has(folderPath))
+        );
     }
 
-    // ── validation ───────────────────────────────────────────────────────────
+    // ── invalidation ─────────────────────────────────────────────────────────
 
     /**
-     * Return true if the cached entry is still usable:
-     *   1. No dirty .md paths since last load
-     *   2. fileCount and maxMtime still match the live file set
-     *   3. Cached settings match current plugin settings
+     * Mark every entry and running scan whose folder contains `path` as stale.
+     * Returns whether the persisted entries changed.
      */
-    isValid(entry: CacheEntry, currentFiles: TFile[], settings: DuplicateReviewerSettings): boolean {
-        // Only invalidate when a dirty path actually falls inside this entry's folder
-        if (this.dirtyPaths.size > 0) {
-            if (entry.folderPath === "/") {
-                return false; // root covers everything
+    invalidate(path: string): boolean {
+        for (const scan of this.activeScans) {
+            if (contains(scan.folderPath, path)) scan.stale = true;
+        }
+        let changed = false;
+        for (const folderPath of this.entries.keys()) {
+            if (contains(folderPath, path) && !this.staleFolders.has(folderPath)) {
+                this.staleFolders.add(folderPath);
+                changed = true;
             }
-            const prefix = entry.folderPath + "/";
-            for (const dirtyPath of this.dirtyPaths) {
-                if (dirtyPath.startsWith(prefix)) return false;
-            }
         }
+        return changed;
+    }
 
-        // File-count + mtime fingerprint
-        if (currentFiles.length !== entry.fileCount) return false;
+    /** Start tracking changes for a scan. Pair with `endScan`. */
+    beginScan(folderPath: string): ScanTicket {
+        const scan = { folderPath, stale: false };
+        this.activeScans.add(scan);
+        return scan;
+    }
 
-        let maxMtime = 0;
-        for (const f of currentFiles) {
-            if (f.stat.mtime > maxMtime) maxMtime = f.stat.mtime;
-        }
-        if (maxMtime !== entry.maxMtime) return false;
+    endScan(scan: ScanTicket): void {
+        this.activeScans.delete(scan);
+    }
 
-        // Settings fingerprint
-        if (
-            entry.settings.titleThreshold !== settings.titleSimilarityThreshold ||
-            entry.settings.enableContent !== settings.enableContentSimilarity ||
-            entry.settings.contentThreshold !== settings.contentSimilarityThreshold ||
-            entry.settings.contentChars !== settings.contentCharsToAnalyze
-        ) {
-            return false;
-        }
-
-        return true;
+    private isValid(entry: CacheEntry, currentFiles: TFile[], settings: DuplicateReviewerSettings): boolean {
+        return (
+            !this.staleFolders.has(entry.folderPath) &&
+            currentFiles.length === entry.fileCount &&
+            newestMtime(currentFiles) === entry.maxMtime &&
+            entry.settings.titleThreshold === settings.titleSimilarityThreshold &&
+            entry.settings.enableContent === settings.enableContentSimilarity &&
+            entry.settings.contentThreshold === settings.contentSimilarityThreshold &&
+            entry.settings.contentChars === settings.contentCharsToAnalyze
+        );
     }
 
     // ── read / write ─────────────────────────────────────────────────────────
 
     /**
-     * Store a scan result.  Computes the staleness fingerprint from the live
-     * file list so we can detect changes on the next access.
+     * Store the result of a scan, unless a note changed while it ran.
+     * Returns whether it was stored.
      */
-    put(folderPath: string, files: TFile[], groups: DuplicateGroup[], settings: DuplicateReviewerSettings): void {
-        let maxMtime = 0;
-        for (const f of files) {
-            if (f.stat.mtime > maxMtime) maxMtime = f.stat.mtime;
-        }
-
-        const serializedGroups: SerializedDuplicateGroup[] = groups.map((g) => ({
-            normalizedTitle: g.normalizedTitle,
-            originalTitles: Array.from(g.originalTitles),
-            filePaths: g.files.map((f) => f.path),
-        }));
-
-        const entry: CacheEntry = {
+    put(scan: ScanTicket, files: TFile[], groups: DuplicateGroup[], settings: DuplicateReviewerSettings): boolean {
+        if (scan.stale) return false;
+        const { folderPath } = scan;
+        this.entries.set(folderPath, {
             folderPath,
             scanTimestamp: Date.now(),
             fileCount: files.length,
-            maxMtime,
-            groups: serializedGroups,
+            maxMtime: newestMtime(files),
+            groups: groups.map((g) => ({
+                normalizedTitle: g.normalizedTitle,
+                originalTitles: Array.from(g.originalTitles),
+                filePaths: g.files.map((f) => f.path),
+            })),
             settings: {
                 titleThreshold: settings.titleSimilarityThreshold,
                 enableContent: settings.enableContentSimilarity,
                 contentThreshold: settings.contentSimilarityThreshold,
                 contentChars: settings.contentCharsToAnalyze,
             },
-        };
-
-        this.entries.set(folderPath, entry);
+        });
+        this.staleFolders.delete(folderPath);
+        return true;
     }
 
     /**
      * Retrieve cached groups for a folder.  Returns null if missing or stale.
-     * Caller must pass the same file list used for validation.
+     * Caller must pass the current file list of the folder.
      */
     get(folderPath: string, currentFiles: TFile[], settings: DuplicateReviewerSettings): DuplicateGroup[] | null {
         const entry = this.entries.get(folderPath);
         if (!entry) return null;
-        if (!this.isValid(entry, currentFiles, settings)) {
+        const groups = this.isValid(entry, currentFiles, settings) ? this.deserialize(entry) : null;
+        if (!groups) {
             this.entries.delete(folderPath);
-            return null;
+            this.staleFolders.delete(folderPath);
         }
-        return this.deserialize(entry);
+        return groups;
     }
 
-    /** Number of live cache entries. */
+    /** Number of cache entries. */
     get size(): number {
         return this.entries.size;
     }
 
     /** Timestamp of the most recent entry, or null if empty. */
     get lastBuilt(): number | null {
-        let latest: number | null = null;
-        for (const entry of this.entries.values()) {
-            if (latest === null || entry.scanTimestamp > latest) {
-                latest = entry.scanTimestamp;
-            }
-        }
-        return latest;
+        return this.mostRecentEntry()?.scanTimestamp ?? null;
     }
 
     /** Return the folder-path key of the most recently built entry, or null. */
     getMostRecentFolderPath(): string | null {
-        let latestTimestamp = -1;
-        let latestKey: string | null = null;
-        for (const [key, entry] of this.entries) {
-            if (entry.scanTimestamp > latestTimestamp) {
-                latestTimestamp = entry.scanTimestamp;
-                latestKey = key;
-            }
-        }
-        return latestKey;
+        return this.mostRecentEntry()?.folderPath ?? null;
     }
 
-    /** Remove only dirty paths that fall within the given folder. */
-    clearDirtyPathsForFolder(folderPath: string): void {
-        if (folderPath === "/") {
-            this.dirtyPaths.clear();
-            return;
-        }
-        const prefix = folderPath + "/";
-        for (const path of this.dirtyPaths) {
-            if (path.startsWith(prefix)) {
-                this.dirtyPaths.delete(path);
-            }
-        }
-    }
-
-    /** Remove all entries and clear dirty tracking. */
+    /** Remove all entries. */
     clear(): void {
         this.entries.clear();
-        this.dirtyPaths.clear();
+        this.staleFolders.clear();
     }
 
     // ── internal ─────────────────────────────────────────────────────────────
 
-    private deserialize(entry: CacheEntry): DuplicateGroup[] {
-        const groups: DuplicateGroup[] = [];
-
-        for (const sg of entry.groups) {
-            const files: TFile[] = [];
-            for (const path of sg.filePaths) {
-                const file = this.app.vault.getFileByPath(path);
-                if (file) files.push(file);
-            }
-            // Drop groups whose files have all been deleted
-            if (files.length < 2) continue;
-
-            groups.push({
-                normalizedTitle: sg.normalizedTitle,
-                originalTitles: new Set(sg.originalTitles),
-                files,
-            });
+    private mostRecentEntry(): CacheEntry | null {
+        let latest: CacheEntry | null = null;
+        for (const entry of this.entries.values()) {
+            if (!latest || entry.scanTimestamp > latest.scanTimestamp) latest = entry;
         }
+        return latest;
+    }
 
+    /** Returns null if a note has gone, for instance renamed while Obsidian was closed. */
+    private deserialize(entry: CacheEntry): DuplicateGroup[] | null {
+        const groups: DuplicateGroup[] = [];
+        for (const { normalizedTitle, originalTitles, filePaths } of entry.groups) {
+            const files: TFile[] = [];
+            for (const path of filePaths) {
+                const file = this.app.vault.getFileByPath(path);
+                if (!file) return null;
+                files.push(file);
+            }
+            groups.push({ normalizedTitle, originalTitles: new Set(originalTitles), files });
+        }
         return groups;
     }
+}
+
+function contains(folderPath: string, path: string): boolean {
+    return folderPath === "/" || path.startsWith(`${folderPath}/`);
+}
+
+function newestMtime(files: TFile[]): number {
+    return files.reduce((newest, file) => Math.max(newest, file.stat.mtime), 0);
 }
