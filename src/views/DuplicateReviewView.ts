@@ -285,7 +285,9 @@ export class DuplicateReviewView extends ItemView {
         mergeBtn.setText("Merge");
         mergeBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            void this.plugin.mergeGroup(group.files).then(() => this.removeGroup(group));
+            void this.plugin
+                .mergeGroup(group.files)
+                .then(() => this.keepGroups(withoutMissingFiles(this.app, this.groups)));
         });
 
         // Dismiss button (persists to ignore list)

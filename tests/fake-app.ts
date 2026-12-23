@@ -56,7 +56,7 @@ export class FakeVault {
     leaves: { type: string; view: unknown; app: unknown }[] = [];
     /** Overridable hooks that run before an operation completes. */
     beforeWrite: (path: string) => void = () => {};
-    beforeTrash: (path: string) => void = () => {};
+    beforeTrash: (path: string) => void | Promise<void> = () => {};
     private listeners = new Map<string, Listener[]>();
     private clock = 1;
 
@@ -119,8 +119,7 @@ export class FakeVault {
     }
 
     private async trash(file: TFile): Promise<void> {
-        await Promise.resolve();
-        this.beforeTrash(file.path);
+        await this.beforeTrash(file.path);
         this.trashed.push(file.path);
         this.remove(file.path);
     }

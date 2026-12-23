@@ -134,6 +134,7 @@ export class ItemView {
     registerEvent(): void {}
 }
 
+export class TextFileView {}
 export class PluginSettingTab {}
 export class FuzzySuggestModal {}
 export class Setting {}

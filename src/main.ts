@@ -25,6 +25,7 @@ import {
 import { CacheManager } from "./cache";
 import { DataStore, PluginData } from "./data-store";
 import { Dismissals } from "./dismissals";
+import { mergeNotes } from "./merge";
 
 // Keys that live at the top level of data.json alongside the cache
 const SETTINGS_KEYS: (keyof DuplicateReviewerSettings)[] = [
@@ -66,6 +67,7 @@ export default class DuplicateReviewerPlugin extends Plugin {
     // Parts of data.json changed by vault events and not written yet
     private unsaved: Set<"cache" | "dismissals"> = new Set();
     private saveTimer: number | null = null;
+    private merging = false;
 
     async onload(): Promise<void> {
         const data = await this.store.load();
@@ -478,33 +480,36 @@ export default class DuplicateReviewerPlugin extends Plugin {
     // ── merge duplicates ───────────────────────────────────────────────────
 
     /**
-     * Merge all files in a group into the first file.
-     * Appends the content of each subsequent file (after a separator) into the
-     * first file, then moves the others to the trash.
+     * Merge all files in a group into the first file and move the others to
+     * the trash. See `mergeNotes` for what happens to frontmatter and links.
      */
     async mergeGroup(files: TFile[]): Promise<void> {
         if (files.length < 2) return;
+        if (this.merging) {
+            new Notice("Another merge is still running.");
+            return;
+        }
 
-        const [primary, ...rest] = files;
-
+        this.merging = true;
         try {
-            let merged = await this.app.vault.read(primary);
-
-            for (const file of rest) {
-                const content = await this.app.vault.read(file);
-                merged += `\n\n---\n\n${content}`;
+            const { removed, kept, relinked } = await mergeNotes(this.app, files);
+            const name = files[0].basename;
+            const links = relinked.length > 0 ? ` Updated links in ${relinked.length} file(s).` : "";
+            if (kept.length === 0) {
+                new Notice(`Merged ${files.length} files into "${name}". ${removed.length} file(s) moved to trash.${links}`);
+            } else {
+                const list = kept.map(({ file, reason }) => `- ${file.path}: ${reason}`).join("\n");
+                new Notice(
+                    `Merged ${files.length} files into "${name}", but ${kept.length} file(s) were not moved to trash. `
+                        + `Merging again would add their content twice.${links}\n${list}`,
+                    0
+                );
             }
-
-            await this.app.vault.modify(primary, merged);
-
-            for (const file of rest) {
-                await this.app.vault.trash(file, true);
-            }
-
-            new Notice(`Merged ${files.length} files into "${primary.basename}". ${rest.length} file(s) moved to trash.`);
         } catch (error) {
             new Notice(`Merge failed: ${errorMessage(error)}`);
             console.error("Merge error:", error);
+        } finally {
+            this.merging = false;
         }
     }
 

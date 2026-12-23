@@ -124,3 +124,38 @@ describe("review pane", () => {
     });
 });
 
+
+describe("merge button", () => {
+    async function review(vault: FakeVault) {
+        const started = await startPlugin(vault);
+        await started.plugin.startDuplicateReview(root);
+        return { ...started, merge: () => started.pane().all("duplicate-review-merge-btn")[0].click() };
+    }
+
+    it("ignores a second click while the merge is running", async () => {
+        const vault = new FakeVault({ "a/X.md": "one", "b/X.md": "two" });
+        const { merge, groups } = await review(vault);
+        vault.beforeTrash = async () => {
+            vault.beforeTrash = () => {};
+            merge();
+            await settle(10);
+        };
+        merge();
+        await settle(50);
+        assert.equal(vault.text("a/X.md"), "one\n\n---\n\ntwo");
+        assert.deepEqual(groups(), []);
+    });
+
+    it("keeps the group in the pane when the merge fails", async () => {
+        const vault = new FakeVault({ "a/X.md": "one", "b/X.md": "two" });
+        const { merge, groups } = await review(vault);
+        vault.beforeWrite = () => { throw new Error("disk full"); };
+        const logged = console.error;
+        console.error = () => {};
+        merge();
+        await settle();
+        console.error = logged;
+        assert.deepEqual(groups(), ["X (2 files)"]);
+        assert.deepEqual(vault.trashed, []);
+    });
+});
