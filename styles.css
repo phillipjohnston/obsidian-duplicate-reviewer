@@ -53,11 +53,6 @@
     border-bottom: 1px solid var(--background-modifier-border);
 }
 
-.duplicate-review-progress {
-    color: var(--text-success);
-    margin-top: 4px;
-}
-
 .duplicate-review-groups {
     margin-top: 8px;
 }

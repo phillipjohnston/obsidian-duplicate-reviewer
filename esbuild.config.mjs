@@ -18,8 +18,12 @@ const context = await esbuild.context({
 });
 
 if (prod) {
-    context.rebuild().catch(() => process.exit(1));
-    context.dispose();
+    try {
+        await context.rebuild();
+    } catch {
+        process.exitCode = 1; // esbuild has already printed the errors
+    }
+    await context.dispose();
 } else {
-    context.watch().catch(() => process.exit(1));
+    await context.watch();
 }
